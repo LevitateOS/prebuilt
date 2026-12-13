@@ -4,7 +4,7 @@ name: Publish prebuilt parts
 # with the recipe an ISO build uses, and publishes it as the release <family>-<key16>.
 # Never replaces a published asset (`prebuilt publish` refuses). See README.md.
 # Checkouts are shallow (history is never read), and the steps that only compile parts
-# (clearing disk space, the image, Recipe, the launcher) run only when the plan found work.
+# (clearing disk space, the images, Recipe, the Ginux tools) run only when the plan found work.
 
 on:
   schedule:
@@ -30,15 +30,16 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTUP_TOOLCHAIN: '1.99.0'
-  GH_TOKEN: ${{ github.token }}
   LEVITATE_PREBUILT_REPO: ${{ github.repository }}
   REPO: ${{ github.workspace }}/levitate
-  # The directory `cargo xtask` gives root's builds: Recipe and the Ginux launcher build here.
+  # The directory `cargo xtask` gives root's builds: Recipe and the Ginux tools build here.
   CARGO_TARGET_DIR: ${{ github.workspace }}/levitate/.artifacts/work/iso-runtime-fixes/cargo-host
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04, the runner Recipe's own CI runs the public Ginux lifecycle on (as root
+    # through sudo); ubuntu-latest is 26.04 now, which that CI has never run.
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
       - name: Check out LevitateOS
@@ -82,7 +83,8 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y build-essential git curl erofs-utils rpm2cpio rpm cpio jq ripgrep xz-utils bzip2 zstd pkg-config libssl-dev
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          # rust-src: the third-party notices of every part read Rust's standard library from it.
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rust-src
           rustup target add --toolchain "$RUSTUP_TOOLCHAIN" x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
           mkdir -p "$REPO/.artifacts/work" "$REPO/.artifacts/prebuilt" "$CARGO_TARGET_DIR"
           echo "WEEK=$(date -u +%G-%V)" >> "$GITHUB_ENV"
@@ -102,8 +104,8 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: levitate/.artifacts/work/iso-runtime-fixes/cargo-host
-          key: target-v1-${{ env.WEEK }}-${{ hashFiles('levitate/Cargo.lock', 'levitate/tools/ginux/Cargo.lock') }}
-          restore-keys: target-v1-
+          key: target-v2-${{ env.WEEK }}-${{ hashFiles('levitate/Cargo.lock', 'levitate/tools/ginux/Cargo.lock') }}
+          restore-keys: target-v2-
 
       - name: Cache download store
         id: store-cache
@@ -170,6 +172,8 @@ jobs:
           fi
         env:
           PART: ${{ inputs.part }}
+          # Only this step and the publishing one use the token (`gh release view`).
+          GH_TOKEN: ${{ github.token }}
 
       - name: Make room on the runner
         if: steps.plan.outputs.work == 'true'
@@ -177,7 +181,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
 
-      - name: Load the pinned compiler image and Ginux source
+      - name: Load the pinned images and Ginux source
         if: steps.plan.outputs.work == 'true'
         id: pin
         working-directory: levitate
@@ -185,28 +189,40 @@ jobs:
           python3 - <<'PYTHON'
           import json, os, re
           from pathlib import Path
-          spec = json.loads(Path('tools/recipe/bootstrap/product-ci.json').read_text())
-          pins = {'GINUX_REPOSITORY': spec['ginux_repository'],
-                  'GINUX_SOURCE_SHA': spec['ginux_revision'],
-                  'IMAGE_SHA256': spec['image_sha256']}
+          bootstrap = Path('tools/recipe/bootstrap')
+          compiler = json.loads((bootstrap / 'product-ci.json').read_text())
+          minimal = json.loads((bootstrap / 'minimal-runtime.json').read_text())
+          # Both images are produced from one Ginux checkout.
+          for field in ('ginux_repository', 'ginux_revision'):
+              assert compiler[field] == minimal[field], field
+          pins = {'GINUX_REPOSITORY': compiler['ginux_repository'],
+                  'GINUX_SOURCE_SHA': compiler['ginux_revision'],
+                  'IMAGE_DIGEST': compiler['image_digest'],
+                  'MINIMAL_IMAGE_DIGEST': minimal['image_digest']}
           assert re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', pins['GINUX_REPOSITORY'])
           assert re.fullmatch(r'[0-9a-f]{40}', pins['GINUX_SOURCE_SHA'])
-          assert re.fullmatch(r'[0-9a-f]{64}', pins['IMAGE_SHA256'])
+          assert re.fullmatch(r'[0-9a-f]{64}', pins['IMAGE_DIGEST'])
+          assert re.fullmatch(r'[0-9a-f]{64}', pins['MINIMAL_IMAGE_DIGEST'])
           with open(os.environ['GITHUB_ENV'], 'a') as env, open(os.environ['GITHUB_OUTPUT'], 'a') as out:
               for name, value in pins.items():
                   env.write(f'{name}={value}\n')
                   out.write(f'{name.lower()}={value}\n')
           PYTHON
 
-      - name: Cache the compiler image
+      # The compiler image (Recipe's runs of the tools and the TUI) and the minimal runtime image
+      # (the apps-build roots of the desktop, display server and login screen parts), each named
+      # by its manifest digest; the builder never produces them (distro/builder/src/recipe/mod.rs).
+      - name: Cache the compiler and minimal runtime images
         if: steps.plan.outputs.work == 'true'
         id: image-cache
         uses: actions/cache/restore@v6
         with:
-          path: levitate/.artifacts/ginux-env/prepared-image-build-tools
-          key: compiler-image-${{ steps.pin.outputs.image_sha256 }}
+          path: |
+            levitate/.artifacts/ginux-env/prepared-image-build-tools
+            levitate/.artifacts/ginux-env/prepared-image-minimal
+          key: images-${{ steps.pin.outputs.image_digest }}-${{ steps.pin.outputs.minimal_image_digest }}
 
-      - name: Check out the pinned Ginux source (to produce the image)
+      - name: Check out the pinned Ginux source (to produce the images)
         if: steps.plan.outputs.work == 'true' && steps.image-cache.outputs.cache-hit != 'true'
         uses: actions/checkout@v7
         with:
@@ -216,16 +232,16 @@ jobs:
           path: levitate/.artifacts/ginux-source
           persist-credentials: false
 
-      - name: Produce the pinned C/runtime image from public inputs
+      - name: Produce the pinned images from public inputs
         if: steps.plan.outputs.work == 'true' && steps.image-cache.outputs.cache-hit != 'true'
         working-directory: levitate
         run: |
           set -euo pipefail
-          # As Recipe's CI does: the pinned launcher, the image producer, then the script.
+          # As Recipe's CI does: the pinned Ginux source (its Rocky base scripts), the image
+          # producer, then prepare-managed-image.py, which checks each manifest digest.
           test "$(git -C .artifacts/ginux-source rev-parse HEAD)" = "$GINUX_SOURCE_SHA"
-          (cd .artifacts/ginux-source && make build)
           cargo build --locked --release -p levitate-recipe --bin recipe-image
-          rm -rf .artifacts/ginux-env/prepared-image-build-tools
+          rm -rf .artifacts/ginux-env/prepared-image-build-tools .artifacts/ginux-env/prepared-image-minimal
           mkdir -p .artifacts/ginux-env
           python3 tools/recipe/scripts/prepare-managed-image.py \
             --spec tools/recipe/bootstrap/product-ci.json \
@@ -233,42 +249,69 @@ jobs:
             --producer "$CARGO_TARGET_DIR/release/recipe-image" \
             --input-root .artifacts/ginux-env/image-inputs \
             --output .artifacts/ginux-env/prepared-image-build-tools
+          # The minimal image has no inputs but the Rocky base the first run acquired.
+          python3 tools/recipe/scripts/prepare-managed-image.py --offline \
+            --spec tools/recipe/bootstrap/minimal-runtime.json \
+            --ginux-source .artifacts/ginux-source \
+            --producer "$CARGO_TARGET_DIR/release/recipe-image" \
+            --input-root .artifacts/ginux-env/image-inputs \
+            --output .artifacts/ginux-env/prepared-image-minimal
 
-      - name: Save the compiler image
+      - name: Save the compiler and minimal runtime images
         if: steps.plan.outputs.work == 'true' && steps.image-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: levitate/.artifacts/ginux-env/prepared-image-build-tools
-          key: compiler-image-${{ steps.pin.outputs.image_sha256 }}
+          path: |
+            levitate/.artifacts/ginux-env/prepared-image-build-tools
+            levitate/.artifacts/ginux-env/prepared-image-minimal
+          key: images-${{ steps.pin.outputs.image_digest }}-${{ steps.pin.outputs.minimal_image_digest }}
 
-      - name: Verify the compiler image against the pin
+      - name: Verify the images against the pins
         if: steps.plan.outputs.work == 'true'
         working-directory: levitate
         run: |
           set -euo pipefail
-          dir=.artifacts/ginux-env/prepared-image-build-tools
-          actual="$(sha256sum "$dir/rootfs.tar" | cut -d' ' -f1)"
-          recorded="$(jq -r .sha256 "$dir/provenance.json")"
-          if [ "$actual" != "$IMAGE_SHA256" ] || [ "$recorded" != "$IMAGE_SHA256" ]; then
-            echo "::error::compiler image mismatch: pin $IMAGE_SHA256, rootfs.tar $actual, provenance.json $recorded"
-            exit 1
-          fi
-          echo "compiler image $IMAGE_SHA256 verified" | tee -a "$GITHUB_STEP_SUMMARY"
+          # The provenance and the layout tar (what Ginux imports) must both name the pinned
+          # manifest digest, whether the image was just produced or came out of the cache.
+          verify() {
+            local dir="$1" want="$2" recorded actual
+            recorded="$(jq -r .manifest_digest "$dir/provenance.json")"
+            actual="$(tar -xOf "$dir/image.oci.tar" "blobs/sha256/$want" | sha256sum | cut -d' ' -f1)"
+            if [ "$recorded" != "$want" ] || [ "$actual" != "$want" ]; then
+              echo "::error::image mismatch in $dir: pin $want, provenance.json $recorded, manifest blob in image.oci.tar $actual"
+              exit 1
+            fi
+            echo "image $want in $dir verified" | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          verify .artifacts/ginux-env/prepared-image-build-tools "$IMAGE_DIGEST"
+          verify .artifacts/ginux-env/prepared-image-minimal "$MINIMAL_IMAGE_DIGEST"
 
-      - name: Build Recipe and the Ginux launcher (as the runner user)
+      - name: Build Recipe and the Ginux tools (as the runner user)
         if: steps.plan.outputs.work == 'true'
         working-directory: levitate
         run: |
           set -euo pipefail
-          # The builder builds both on first use as root; built here they are already
-          # current there, so root writes nothing into the cargo registry or target.
+          # The builder builds both on first use as root, offline, the way it does below; built
+          # here with the same flags and target directories they are already current there, so
+          # root writes nothing into the cargo registry or target (distro/builder/src/recipe).
           cargo build --locked --release -p levitate-recipe --bin recipe
-          (cd tools/ginux && cargo build --locked -q -p ginux-init --bin ginux --release \
-            --target x86_64-unknown-linux-gnu --target-dir "$CARGO_TARGET_DIR/ginux")
+          flags="$(sed -n 's/^FREESTANDING_RUSTFLAGS := //p' tools/ginux/Makefile)"
+          test -n "$flags" || { echo "no FREESTANDING_RUSTFLAGS line in tools/ginux/Makefile" >&2; exit 1; }
+          cd tools/ginux
+          RUSTFLAGS="$flags" cargo build --locked -q --release -p ginux-init --bin ginux \
+            --target x86_64-unknown-linux-gnu --target-dir "$CARGO_TARGET_DIR/ginux"
+          RUSTFLAGS='' CC_x86_64_unknown_linux_musl=gcc cargo build --locked -q --release -p ginux-cli -p ginux-oci \
+            --target x86_64-unknown-linux-musl --target-dir "$CARGO_TARGET_DIR/ginux/host"
+          RUSTFLAGS='' CC_x86_64_unknown_linux_musl=gcc cargo build --locked -q --release -p ginux-allocator \
+            --target-dir "$CARGO_TARGET_DIR/ginux/host"
 
       - name: Compile and publish
         if: steps.plan.outputs.work == 'true'
         working-directory: levitate
+        # `sudo env` hands the compile (root's builder and everything it runs) a cleared
+        # environment: the token reaches only the `prebuilt publish` run as the runner user.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           BUILDER="$CARGO_TARGET_DIR/release/distro-builder"
@@ -334,7 +377,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: levitate/.artifacts/work/iso-runtime-fixes/cargo-host
-          key: target-v1-${{ env.WEEK }}-${{ hashFiles('levitate/Cargo.lock', 'levitate/tools/ginux/Cargo.lock') }}
+          key: target-v2-${{ env.WEEK }}-${{ hashFiles('levitate/Cargo.lock', 'levitate/tools/ginux/Cargo.lock') }}
 
       - name: Save download store cache
         if: always() && steps.store-cache.outputs.cache-hit != 'true'
